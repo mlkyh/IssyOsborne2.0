@@ -43,9 +43,6 @@ jobs:
           --noconfirm
           --onefile
           --windowed
-          --collect-all numpy
-          --collect-all scipy
-          --collect-all matplotlib
           --icon=icone.png
           --name IssyOsborne
           main.py
