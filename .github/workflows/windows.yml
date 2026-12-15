@@ -6,6 +6,7 @@ on:
   push:
     paths:
       - '.github/workflows/windows.yml'
+      - 'installer.iss'
 
 permissions:
   contents: read
@@ -43,14 +44,38 @@ jobs:
           --noconfirm
           --onefile
           --windowed
+          --collect-all numpy
+          --collect-all scipy
+          --collect-all matplotlib
           --icon=icon.png
           --name IssyOsborne
           main.py
 
-      - name: Upload executable
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if ($iscc) {
+            & $iscc.Source installer.iss
+          } else {
+            & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
+          }
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Upload portable executable
         uses: actions/upload-artifact@v7
         with:
-          name: IssyOsborne-Windows-x64
+          name: IssyOsborne-Windows-Portable
           path: dist/IssyOsborne.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: IssyOsborne-Windows-Installer
+          path: dist/IssyOsborne-*-Setup.exe
           if-no-files-found: error
           retention-days: 30
