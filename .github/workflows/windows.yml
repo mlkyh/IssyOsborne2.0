@@ -43,7 +43,7 @@ jobs:
           --noconfirm
           --onefile
           --windowed
-          --icon=icone.png
+          --icon=icon.png
           --name IssyOsborne
           main.py
 
