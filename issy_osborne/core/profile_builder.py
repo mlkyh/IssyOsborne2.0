@@ -1,26 +1,9 @@
 from __future__ import annotations
 
-"""
-Initial profile builder.
+"""Analytical initial profile builder for IssyOsborne.
 
-This module generates the initial film-thickness profile h(x, 0).
-
-The profile is built from several analytical regions. The only unknown profile
-parameter is the minimum film thickness `hmin`. It is estimated automatically
-using a local continuity criterion near the outlet transition.
-
-Two spatial grids are intentionally separated:
-
-1. internal grid
-   Used only to determine `hmin` in a way that does not depend on the display
-   interval.
-
-2. display grid
-   Used to return the final profile shown in the GUI and passed to the transient
-   calculation.
-
-This separation makes the computed physical profile less sensitive to the
-chosen plotting interval.
+Five sigmoid regions with local C2 transitions, followed by C1 Crook/Hertz
+extensions. The hmin construction parameter is determined analytically.
 """
 
 import math
@@ -37,64 +20,52 @@ from issy_osborne.core.results import Profile
 # Elementary numerical functions
 # =============================================================================
 
-def hp(A: float, B: float, C: float, D: float, x):
-    """Evaluate one analytical segment of the initial profile.
+def hp(A: float, B: float, C: float, D: float, x,
+       b: float, rb: float, hcen: float):
+    """One profile segment. A, B, hcen: m; b: µm; rb: mm. Output: nm."""
+    r = np.abs(np.asarray(x, dtype=float))
+    h = np.full_like(r, np.nan, dtype=float)
+    z1, z2 = 1.464416486, 3.0
 
-    Parameters
-    ----------
-    A:
-        Reference thickness level, in meters.
+    # 1. Sigmoid
+    m = r < z1
+    with np.errstate(divide="ignore", over="ignore"):
+        h[m] = A + B / (1.0 + (abs(C) / r[m]) ** D)
+    h[r == 0] = A if D > 0 else A + B if D < 0 else A + B / 2
 
-    B:
-        Amplitude coefficient, in meters.
+    # 2. Crook: exact matching of value and first derivative
+    S = 1.0 / (1.0 + (abs(C) / z1) ** D)
+    Bc = B * D * S * (1.0 - S) / (1.5 * z1 * math.sqrt(z1 - 1.0))
+    Ac = A + B * S - Bc * (z1 - 1.0) ** 1.5
 
-    C:
-        Horizontal scaling coefficient.
+    m = (r >= z1) & (r < z2)
+    h[m] = Ac + Bc * (r[m] - 1.0) ** 1.5
 
-    D:
-        Shape exponent.
+    # 3. Hertz: exact matching of value and first derivative
+    m = r >= z2
+    if np.any(m):
+        K = (b * 1e-6) ** 2 / (math.pi * rb * 1e-3)
 
-    x:
-        Dimensionless spatial coordinate.
+        def g(r):
+            return K * ((r**2 - 2.0) * np.arccos(1.0 / r)
+                        + np.sqrt(r**2 - 1.0))
 
-    Returns
-    -------
-    float or ndarray
-        Film thickness in nanometers.
+        g0 = g(z2)
+        A2 = Ac + Bc * (z2 - 1.0) ** 1.5 - hcen - g0
+        B2 = (1.5 * z2 * Bc * math.sqrt(z2 - 1.0)
+              - 2.0 * g0 - 4.0 * K * math.acos(1.0 / z2))
+        u = z2 / r[m]
+        h[m] = hcen + g(r[m]) + u * (A2 + (A2 + B2) * (1.0 - u))
 
-    Notes
-    -----
-    The expression contains C/x. The point x = 0 is therefore handled
-    explicitly. The limiting value of the inner branch is A.
-    """
-    x_arr = np.asarray(x, dtype=float)
-    out = np.empty_like(x_arr, dtype=float)
+    h *= 1e9
+    return float(h) if h.ndim == 0 else h
 
-    # Inner analytical expression.
-    inner = np.abs(x_arr) < 1.5
-    x_inner = x_arr[inner]
 
-    out_inner = np.empty_like(x_inner, dtype=float)
-
-    # Explicit limit at x = 0.
-    zero = np.abs(x_inner) < 1e-15
-    out_inner[zero] = A * 1e9
-
-    # General inner expression.
-    nonzero = ~zero
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        out_inner[nonzero] = (
-            A + B / (1.0 + (C / x_inner[nonzero]) ** D)
-        ) * 1e9
-
-    out[inner] = out_inner
-
-    # Outer tail expression.
-    out[~inner] = (
-        A + B * (np.abs(x_arr[~inner]) - 1.0) ** math.sqrt(3.0 / 2.0)
-    ) * 1e9
-
-    return out if out.ndim else float(out)
+def hp_blend(x, x0, w, h_left, h_right):
+    """Quintic transition, matching values and first two derivatives at edges."""
+    t = np.clip((x - x0 + w) / (2.0 * w), 0.0, 1.0)
+    T = t**3 * (10.0 - 15.0 * t + 6.0 * t**2)
+    return (1.0 - T) * h_left + T * h_right
 
 
 def line_fit_r2(x: np.ndarray, y: np.ndarray) -> float:
@@ -189,17 +160,7 @@ class Pieces:
 # =============================================================================
 
 class InitialProfileBuilder:
-    """Build the initial profile h(x, 0).
-
-    The builder follows this workflow:
-
-    1. compute the physical constants;
-    2. estimate hmin on an internal computational grid;
-    3. rebuild the final profile on the display grid.
-
-    The search for hmin is deliberately performed on an internal grid so that
-    changing the plot interval does not change the optimized physical profile.
-    """
+    """Build h(x, 0) analytically, independently of display discretization."""
 
     def __init__(self, params: Params):
         self.params = params
@@ -308,7 +269,11 @@ class InitialProfileBuilder:
         # Horizontal scaling coefficients.
         C1 = -math.pi / 2.0
         C2 = 2.0
-        C3 = c.Xm - 2.0 * (math.pi / 3.0 + c.X1)
+        # Equality of sigmoid heights at Xm.
+        C3 = c.Xm * (
+            math.pi**2 / (7.0 * (2.0 + c.Xm))
+            * (1.0 + (math.pi / (3.0 * c.Xm)) ** (9.0 * math.pi)) - 1.0
+        ) ** (-1.0 / (9.0 * math.pi))
         C4 = math.pi / 3.0
         C5 = math.pi / 2.0
 
@@ -322,7 +287,7 @@ class InitialProfileBuilder:
     # Spatial grids
     # -------------------------------------------------------------------------
     def internal_interval(self, c: Constants) -> float:
-        """Return the computational interval used to determine hmin.
+        """Return the interval retained for optional continuity diagnostics.
 
         The interval must contain every characteristic location involved in the
         continuity test and in the profile construction. It is intentionally
@@ -343,7 +308,7 @@ class InitialProfileBuilder:
         return max(1.6, max(abs(x) for x in landmarks) + 0.15)
 
     def internal_grid(self, c: Constants) -> np.ndarray:
-        """Build the internal grid used for hmin estimation.
+        """Build the internal grid retained for continuity diagnostics.
 
         The number of points is linked to the user-selected profile size so that
         the computational cost remains consistent with the requested resolution.
@@ -369,61 +334,38 @@ class InitialProfileBuilder:
     # Piecewise profile construction
     # -------------------------------------------------------------------------
     def fill_profile(self, x: np.ndarray, hmin: float, c: Constants) -> np.ndarray:
-        """Evaluate the complete initial profile on a given grid.
-
-        The profile is filled sequentially by analytical regions:
-
-        1. left inlet region;
-        2. central approach region;
-        3. minimum-thickness region;
-        4. outlet transition region;
-        5. outer outlet tail.
-
-        The sequential structure is intentional because each region is valid
-        only until the next characteristic boundary is reached.
-        """
+        """Vectorized equivalent of Igor hpProfil; no discrete smoothing."""
         x = np.asarray(x, dtype=float)
-        n = len(x)
-        h = np.full(n, np.nan, dtype=float)
+        h = np.full_like(x, np.nan, dtype=float)
         q = self.pieces(hmin, c)
 
-        i = 0
+        xa = c.Xm - 4.0 * (math.pi / 3.0 + c.X1)
+        xr = math.pi / (2.0 + c.Xm)
+        w = (math.pi / 3.0 + c.X1) / 2.0
 
-        def put(value: float) -> None:
-            """Store one profile value and advance the current index."""
-            nonlocal i
-            h[i] = value
-            i += 1
+        def f1(z): return hp(q.A1, q.B1, q.C1, q.D1, z, c.b, self.params.rb, c.hcen)
+        def f2(z): return hp(q.A1, q.B1, q.C2, q.D1, z, c.b, self.params.rb, c.hcen)
+        def f3(z): return hp(q.A2, q.B2, q.C3, q.D2, z, c.b, self.params.rb, c.hcen)
+        def f4(z): return hp(q.A2, q.B3, q.C4, -q.D2, z, c.b, self.params.rb, c.hcen)
+        def f5(z): return hp(q.A4, q.B4, q.C5, q.D1, z, c.b, self.params.rb, c.hcen)
 
-        # Region 1: left side up to the center.
-        while True:
-            put(hp(q.A1, q.B1, q.C1, q.D1, x[i]))
-            if not (i < n - 1 and x[i] <= 0.0):
-                break
+        # Original sigmoid regions.
+        m = x <= 0.0
+        h[m] = f1(x[m])
+        m = (x > 0.0) & (x < xa - w)
+        h[m] = f2(x[m])
+        m = (x > xa + w) & (x < c.Xm - w)
+        h[m] = f3(x[m])
+        m = (x > c.Xm + w) & (x < xr - w)
+        h[m] = f4(x[m])
+        m = x > xr + w
+        h[m] = f5(x[m])
 
-        # Region 2: central approach.
-        limit_2 = c.Xm - 4.0 * (math.pi / 3.0 + c.X1)
-        while True:
-            put(hp(q.A1, q.B1, q.C2, q.D1, x[i]))
-            if not (i < n - 1 and x[i] <= limit_2):
-                break
-
-        # Region 3: approach to the minimum film thickness.
-        while True:
-            put(hp(q.A2, q.B2, q.C3, q.D2, x[i]))
-            if not (i < n - 1 and x[i] <= c.Xm):
-                break
-
-        # Region 4: outlet transition after the minimum.
-        limit_4 = math.pi / (2.0 + c.Xm)
-        while True:
-            put(hp(q.A2, q.B3, q.C4, -q.D2, x[i]))
-            if not (i < n - 1 and ((x[i] < -c.X1) or (x[i] <= limit_4))):
-                break
-
-        # Region 5: outer outlet tail.
-        while i < n:
-            put(hp(q.A4, q.B4, q.C5, q.D1, x[i]))
+        # Three local C2 transitions.
+        for x0, left, right in ((xa, f2, f3), (c.Xm, f3, f4), (xr, f4, f5)):
+            m = (x >= x0 - w) & (x <= x0 + w)
+            z = x[m]
+            h[m] = hp_blend(z, x0, w, left(z), right(z))
 
         return h
 
@@ -452,69 +394,26 @@ class InitialProfileBuilder:
         return line_fit_r2(x[mask], h[mask])
 
     def find_hmin(self, c: Constants) -> tuple[float, dict[str, Any]]:
-        """Find the minimum film thickness hmin.
+        """Determine the sigmoid construction level by h4(Xr) = h5(Xr)."""
+        xr = math.pi / (2.0 + c.Xm)
+        S4 = 1.0 / (1.0 + (math.pi / (3.0 * xr)) ** (9.0 * math.pi))
+        S5 = 1.0 / (1.0 + (math.pi / (2.0 * xr)) ** (2.0 * math.pi))
+        Q = 1.0 + 10.0 * math.pi * S5 - 7.0 / math.pi * S4
+        hmin = c.hcen * Q / (1.0 + Q)
 
-        The search starts from hmin = 0 and increases it by:
-
-            h_step = Ctest / Np
-
-        expressed as a fraction of hcen.
-
-        The search stops when the local continuity score stops improving.
-        """
-        p = self.params
-
-        if p.ctest <= 0:
-            raise ValueError("Continuity test step must be strictly positive.")
-
+        # Optional diagnostic, retained for compatibility; no optimization.
         x_int = self.internal_grid(c)
-
-        # Relative search step.
-        hpas = p.ctest / p.np_points
-
-        hmin = 0.0
-        previous_r2 = None
-        last_delta = 1.0
-        iterations = 0
-
-        hmin_used = 0.0
-        last_r2 = float("nan")
-
-        while hmin < c.hcen:
-            h = self.fill_profile(x_int, hmin, c)
-            r2 = self.continuity_r2(x_int, h, c)
-
-            if previous_r2 is None:
-                last_delta = 1.0
-            else:
-                last_delta = r2 - previous_r2
-
-            if last_delta < 0.0:
-                break
-
-            hmin_used = hmin
-            previous_r2 = r2
-            last_r2 = r2
-
-            iterations += 1
-            hmin = c.hcen * iterations * hpas
-
-            # Safety guard against numerical cases where the score never
-            # decreases.
-            if iterations > int(p.np_points) + 5:
-                break
-
+        h_int = self.fill_profile(x_int, hmin, c)
         info = {
-            "continuity_mode": "r2_internal_grid",
-            "continuity_step": hpas,
-            "continuity_iterations": iterations,
-            "continuity_last_r2": last_r2,
-            "continuity_last_delta": last_delta,
+            "continuity_mode": "analytical",
+            "continuity_step": 0.0,
+            "continuity_iterations": 0,
+            "continuity_last_r2": self.continuity_r2(x_int, h_int, c),
+            "continuity_last_delta": float("nan"),
             "profile_internal_interval": self.internal_interval(c),
             "profile_internal_points": len(x_int),
         }
-
-        return hmin_used, info
+        return hmin, info
 
     # -------------------------------------------------------------------------
     # Public API
@@ -529,7 +428,7 @@ class InitialProfileBuilder:
         # Physical constants.
         c = self.constants()
 
-        # Estimate hmin on the internal computational grid.
+        # Determine hmin analytically (no iterative search).
         hmin, search_info = self.find_hmin(c)
 
         # Rebuild the final profile on the display grid.
@@ -557,7 +456,8 @@ class InitialProfileBuilder:
             "PH": c.PH,
             "Xm": c.Xm,
             "X1": c.X1,
-            "profile_builder": "clean_interval_independent",
+            "profile_builder": "analytical_c1_crook_hertz",
+            "hmin_real": float(np.min(h[finite])) * 1e-9 if np.any(finite) else float("nan"),
             "profile_warnings": warnings,
             **search_info,
         }
