@@ -34,7 +34,6 @@ class Params:
     hersey_rstar: bool = False
     starv_on: bool = True
     hzero: float = 1e-12
-    ctest: float = 1.0
 
     # Affichage/export
     hide_range: bool = False

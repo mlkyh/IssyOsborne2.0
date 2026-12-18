@@ -8,7 +8,6 @@ from scipy.special import erfc, erfi
 from issy_osborne.core.params import Params
 from issy_osborne.core.results import Profile, Results
 from issy_osborne.core.starvation import StarvationModel
-from issy_osborne.utils.interpolation import WaveInterpolator
 from issy_osborne.utils.math_utils import (
     automatic_time_step,
     pow_three_quarters_positive,
@@ -16,6 +15,24 @@ from issy_osborne.utils.math_utils import (
     strict_sqrt,
     triangular_signal,
 )
+
+
+# Numerical compatibility switches. No changes to the analytical equations.
+IGOR_SINGLE_PRECISION = True
+IGOR_GRID = True  # True: reproduce the original DeletePoints/Redimension/SetScale
+DEBUG_ACCEL = False
+RAISE_ON_INVALID = False
+
+
+def _wave_eval(axis, values):
+    """Linear interpolation, with constant extension at the endpoints."""
+    axis = np.asarray(axis, dtype=float)
+    values = np.asarray(values, dtype=float)
+
+    def evaluate(x):
+        return float(np.interp(float(x), axis, values))
+
+    return evaluate
 
 
 class TransientEHLModel:
@@ -30,7 +47,7 @@ class TransientEHLModel:
     NumPy arrays store values only. They do not carry their own physical x-axis.
     Therefore `wave_x` stores the coordinate axis associated with `hu0`,
     `htemp`, and `h`. Every evaluation h(x) must be done through
-    `WaveInterpolator(wave_x, values)`.
+    `_wave_eval(wave_x, values)`.
     """
 
     def __init__(self, params: Params):
@@ -60,55 +77,72 @@ class TransientEHLModel:
         # ------------------------------------------------------------------
         # 2. Initial profile preparation
         # ------------------------------------------------------------------
-        dx_raw = profile.x
-        hu0_raw = profile.h
+        dx_raw = np.asarray(profile.x, dtype=float)
+        hu0_raw = np.asarray(profile.h, dtype=float)
         derived = dict(profile.derived)
+        if dx_raw.ndim != 1 or dx_raw.shape != hu0_raw.shape:
+            raise ValueError("Invalid initial profile arrays.")
+        if not np.all(np.isfinite(dx_raw)) or not np.all(np.isfinite(hu0_raw)):
+            raise ValueError("Non-finite initial profile.")
+        if len(dx_raw) < 3 or not np.all(np.diff(dx_raw) > 0):
+            raise ValueError("Initial profile coordinates must be strictly increasing.")
 
-        # Keep only the symmetric part of the initial spatial domain.
-        minspread = min(abs(np.nanmin(dx_raw)), np.nanmax(dx_raw))
+        if IGOR_SINGLE_PRECISION:
+            # Make/O without /D stores values in 32 bits; calculations use doubles.
+            dx_raw = dx_raw.astype(np.float32).astype(float)
+            hu0_raw = hu0_raw.astype(np.float32).astype(float)
 
-        # Remove left-side points outside the symmetric interval.
-        left = 0
-        while left + 1 < len(dx_raw):
-            left += 1
-            if dx_raw[left] >= -minspread:
-                break
+        minspread = min(abs(dx_raw[0]), dx_raw[-1])
+        if minspread <= 0:
+            raise ValueError("Initial profile must span X=0.")
 
-        dx = dx_raw[left:].copy()
-        hu0 = hu0_raw[left:].copy()
+        if IGOR_GRID:
+            # Exact historical deletion (the two do loops execute at least once).
+            left = 1
+            while left < len(dx_raw) and dx_raw[left] < -minspread:
+                left += 1
+            dx = dx_raw[left:].copy()
+            hu0 = hu0_raw[left:].copy()
+            right = len(dx) - 2
+            while right >= 0 and dx[right] > minspread:
+                right -= 1
+            dx = dx[:right].copy()
+            hu0 = hu0[:right].copy()
+            wave_x = np.linspace(-minspread, minspread, len(dx))
+        else:
+            # Preserve the improvement from the aligned spatial grid.
+            mask = (dx_raw >= -minspread) & (dx_raw <= minspread)
+            dx = dx_raw[mask].copy()
+            hu0 = hu0_raw[mask].copy()
+            wave_x = dx.copy()
 
-        # Remove right-side points outside the symmetric interval.
-        right = len(dx) - 1
-        while right - 1 >= 0:
-            right -= 1
-            if dx[right] <= minspread:
-                break
-
-        # Keep at least two points to avoid degenerate interpolation.
-        right = max(2, right)
-        dx = dx[:right].copy()
-        hu0 = hu0[:right].copy()
         npnt = len(dx)
-
-        # Coordinate axis used for all profile evaluations h(x).
-        wave_x = np.linspace(-minspread, minspread, npnt)
+        if npnt < 3:
+            raise ValueError("Too few points after spatial trimming.")
 
         # ------------------------------------------------------------------
         # 3. Time grid and imposed velocity
         # ------------------------------------------------------------------
+        if p.tau <= 0 or p.deltat <= 0 or p.u0 <= 0:
+            raise ValueError("tau, deltat and u0 must be strictly positive.")
         nt = int(math.floor(p.ntau * (p.tau / p.deltat) + 1))
-        temps = np.arange(nt) * p.deltat
-        velocity = triangular_signal(temps, p.tau, p.u0)
-        sx_values = velocity / p.u0
+        if nt < 2:
+            raise ValueError("Time grid contains fewer than two points.")
 
-        # Shifted velocity used in the starvation law.
-        temps_shifted = temps + 0.8 * p.tau
-        shifted_velocity = triangular_signal(temps_shifted, p.tau, p.u0)
+        # Round each stored wave, as Igor does, not the intermediate arithmetic.
+        def stored(values):
+            values = np.asarray(values, dtype=float)
+            return values.astype(np.float32).astype(float) if IGOR_SINGLE_PRECISION else values
 
-        # Main arrays.
-        h = np.full(npnt, np.nan)
+        temps = stored(np.arange(nt, dtype=float) * p.deltat)
+        velocity = stored(triangular_signal(temps, p.tau, p.u0))
+        sx_values = stored(velocity / p.u0)
+        temps_shifted = stored(temps + 0.8 * p.tau)
+        shifted_velocity = stored(triangular_signal(temps_shifted, p.tau, p.u0))
+
+        h = np.full(npnt, np.nan, dtype=np.float32 if IGOR_SINGLE_PRECISION else float)
         htemp = h.copy()
-        profiles = np.full((max(nt - 1, 1), npnt), np.nan)
+        profiles = np.full((nt - 1, npnt), np.nan)
         center_thickness = np.full(nt, np.nan)
 
         # ------------------------------------------------------------------
@@ -140,13 +174,13 @@ class TransientEHLModel:
         sig_lim = 1200.0
 
         # Auxiliary thickness scale used in later deceleration phases.
-        hteg = max(float(np.nanmax(hu0)), 1e-30)
+        hteg = 0.0  # Igor initializes HTEG to zero.
 
         # Starvation multiplier.
         ks = 1.0
 
         # Interpolator for the initial profile.
-        hu = WaveInterpolator(wave_x, hu0)
+        hu = _wave_eval(wave_x, hu0)
 
         # Diagnostic counters.
         branch_counts = {
@@ -159,19 +193,21 @@ class TransientEHLModel:
 
         starvation = StarvationModel(p, derived)
         stemp_global = 0.0
-        eps_phase = 1e-9 * p.tau
         # ------------------------------------------------------------------
         # 5. Time integration
         # ------------------------------------------------------------------
         for n in range(nt - 1):
             sx = float(sx_values[n])
             sg = sign_value(sx)
-            ht = WaveInterpolator(wave_x, htemp)
+            ht = _wave_eval(wave_x, htemp)
             
-            phase = int(math.floor((temps[n] + eps_phase) / p.tau))
-            is_first_decel = temps[n] <= p.tau + eps_phase
-            is_decel = temps[n] > p.tau + eps_phase and phase % 2 == 0
-            is_accel = temps[n] >= p.tau - eps_phase and phase % 2 == 1
+            t = float(temps[n])
+            phase = int(math.floor(t / p.tau))
+            is_first_decel = t <= p.tau
+            is_decel = t > p.tau and phase % 2 == 0
+            is_accel = t > p.tau and phase % 2 == 1
+            # The starvation law uses >= (unlike the acceleration calculation).
+            is_starv_accel = t >= p.tau and phase % 2 == 1
             
             # ==============================================================
             # 5.1 First deceleration
@@ -194,6 +230,7 @@ class TransientEHLModel:
                                 f"n={n}, j={j}, x={x}, first_decel",
                             )
 
+                    # Kept outside the preceding else, exactly as in Igor Main().
                     if sigma > sig_lim:
                         h[j] = hu0[j] * stemp_global ** 0.75
                     else:
@@ -208,7 +245,7 @@ class TransientEHLModel:
                         )
 
                 htemp = h.copy()
-                ht = WaveInterpolator(wave_x, htemp)
+                ht = _wave_eval(wave_x, htemp)
 
             # ==============================================================
             # 5.2 Starvation correction
@@ -222,7 +259,7 @@ class TransientEHLModel:
                 if nh > nh_limit:
                      gam = max(starvation.gamma(abs(shifted_velocity[n]) * 1e-3), 1e-12)
 
-                     if temps[n] >= p.tau and int(math.floor(temps[n] / p.tau)) % 2 == 1:
+                     if is_starv_accel:
                          ks = inlet_ratio / (1.0 + wake_ratio**gam) ** (1.0 / gam) + 0.3
                      else:
                          ks = inlet_ratio / (1.0 + wake_ratio**gam) ** (1.0 / gam) + 0.38
@@ -230,7 +267,7 @@ class TransientEHLModel:
                      branch_counts["starvation"] += 1
 
                 else:
-                    if temps[n] >= p.tau and int(math.floor(temps[n] / p.tau)) % 2 == 1:
+                    if is_starv_accel:
                         gam = max(starvation.gamma(p.u0 * 1e-3), 1e-12)
                         ks = inlet_ratio / (1.0 + wake_ratio**gam) ** (1.0 / gam)
                         branch_counts["starvation"] += 1
@@ -286,7 +323,10 @@ class TransientEHLModel:
             # ==============================================================
             if is_accel:
                 branch_counts["accel"] += 1
-                ht = WaveInterpolator(wave_x, htemp)
+                ht = _wave_eval(wave_x, htemp)
+                if DEBUG_ACCEL:
+                    inlet_before = ht(-sg * xm)
+                    center_before = ht(0)
 
                 for j, x in enumerate(dx):
                     u = j if sx > 0 else npnt - 1 - j
@@ -302,6 +342,8 @@ class TransientEHLModel:
                         if sigma >= 4 or x + xm - sigma * sx**2 / 4 <= 0:
                             if x >= xm:
                                 if abs(sx) <= 1.6 * sigma ** (-0.8) + 0.08:
+                                    # Igor uses Htemp(Sign(Sx[n])*Dx[j]). Dx[j]
+                                    # and the scaled coordinate of H[u] can differ.
                                     h[u] = ht(sg * x)
                                 else:
                                     if abs(sx) > strict_sqrt(
@@ -378,14 +420,20 @@ class TransientEHLModel:
                                 / pow_three_quarters_positive(base)
                             )
 
-                    if not np.isfinite(h[u]) or h[u] == 0:
+                    if h[u] == 0:
                         h[u] = p.hzero
 
                 htemp = h.copy()
-                ht = WaveInterpolator(wave_x, htemp)
+                ht = _wave_eval(wave_x, htemp)
 
-                if np.isfinite(ht(sg * x1)):
-                    hteg = ht(sg * x1) / max(ks, 1e-300)
+                if not np.isnan(ht(-sg * xm)):
+                    hteg = float(np.interp(sg * x1, dx, htemp)) / max(ks, 1e-300)
+
+                if DEBUG_ACCEL:
+                    print(f"t/tau={t/p.tau:.10g} sx={sx:.10g} "
+                          f"hc_before={center_before:.10g} hc={ht(0):.10g} "
+                          f"inlet_before={inlet_before:.10g} inlet={ht(-sg*xm):.10g} "
+                          f"ks={ks:.10g} hteg={hteg:.10g}")
 
             # ==============================================================
             # 5.5 Numerical cleanup and storage
@@ -393,6 +441,8 @@ class TransientEHLModel:
             invalid = ~np.isfinite(h)
             if np.any(invalid):
                 branch_counts["nan_outputs"] += int(np.sum(invalid))
+                if RAISE_ON_INVALID:
+                    raise FloatingPointError(f"Invalid profile: n={n}, phase={phase}, t={t:.12g}, X={wave_x[np.flatnonzero(invalid)[0]]:.12g}")
                 h[invalid] = p.hzero
 
             huge_limit = 1e9 * max(float(np.nanmedian(hu0)), 1.0)
@@ -401,8 +451,9 @@ class TransientEHLModel:
                 branch_counts["nan_outputs"] += int(np.sum(huge))
                 h[huge] = p.hzero
 
-            ht = WaveInterpolator(wave_x, h)
-            center_thickness[n] = ht(0)
+            htemp = h.copy()
+            ht = _wave_eval(wave_x, h)
+            center_thickness[n] = float(stored(ht(0)))
             profiles[n] = h.copy()
 
         # ------------------------------------------------------------------
@@ -421,10 +472,16 @@ class TransientEHLModel:
             "wave_x_min": float(wave_x[0]),
             "wave_x_max": float(wave_x[-1]),
             "branch_counts": branch_counts,
+            "igor_single_precision": IGOR_SINGLE_PRECISION,
+            "igor_grid": IGOR_GRID,
+            "grid_difference": float(np.max(np.abs(wave_x - dx))),
+            "grid_symmetry_error": float(np.max(np.abs(dx + dx[::-1]))),
         }
 
         return Results(
-            dx=dx,
+            # Plot/export the transient H waves on the SetScale/I axis.
+            # The separate Dx array above is still used for j and HTEG.
+            dx=wave_x,
             hu0=hu0,
             temps=temps,
             velocity=velocity,

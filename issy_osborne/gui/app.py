@@ -278,7 +278,6 @@ class IssyOsborneApp(tk.Tk):
             [
                 ("np_points", "Size (points)"),
                 ("rdist", "Interval +/-"),
-                ("ctest", "Continuity test step"),
             ],
         )
         self._add_check(inp, "auto_profile", "Auto. calculated initial profile h(x,0)")
@@ -571,8 +570,6 @@ class IssyOsborneApp(tk.Tk):
             raise ValueError("Size (points) doit être >= 10.")
         if self.params.tau <= 0 or self.params.deltat <= 0:
             raise ValueError("τ et Δt doivent être strictement positifs.")
-        if self.params.ctest <= 0:
-            raise ValueError("Continuity test step doit être strictement positif.")
         if self.params.u0 == 0:
             raise ValueError("u0 ne doit pas être nul.")
 

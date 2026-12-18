@@ -10,7 +10,7 @@ class WaveInterpolator:
         self.x = np.asarray(x, dtype=float)
         self.y = np.asarray(y, dtype=float)
 
-    def __call__(self, xp: float, *, outside=np.nan) -> float:
+    def __call__(self, xp: float, *, outside="clamp") -> float:
         xp = float(xp)
         if not np.isfinite(xp) or xp < float(self.x[0]) or xp > float(self.x[-1]):
             if outside == "clamp":
